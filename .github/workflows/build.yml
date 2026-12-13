@@ -1,0 +1,49 @@
+name: Build Code2APK (APK + EXE)
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle :app:assembleDebug --no-daemon
+      - run: cp app/build/outputs/apk/debug/app-debug.apk Code2APK.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Code2APK-apk
+          path: Code2APK.apk
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pyinstaller
+      - run: pyinstaller --noconfirm --onefile --windowed --name Code2APK --add-data "shared/builder;builder" desktop/code2apk.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Code2APK-exe
+          path: dist/Code2APK.exe
+  release:
+    needs: [apk, exe]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" out/Code2APK.apk out/Code2APK.exe --repo "${{ github.repository }}" --title "Code2APK build ${{ github.run_number }}" --notes "Code2APK.apk (Android) + Code2APK.exe (Windows)"
