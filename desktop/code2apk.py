@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Code2APK Desktop: upload a project to GitHub or build an APK through GitHub Actions."""
-import base64, json, os, queue, re, shutil, sys, threading, time
+import base64, io, json, os, queue, re, shutil, socket, sys, threading, time, uuid
 import urllib.error, urllib.request, zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -13,7 +13,81 @@ SKIP = {".git", "node_modules", ".gradle", "__MACOSX"}
 SECRET = re.compile(r"ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|gho_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 WF = ".github/workflows/build-apk.yml"
 MAX_FILE, INLINE = 20 * 1024 * 1024, 2 * 1024 * 1024
-BG, PANEL, LINE, ACC, FG, MUTED = "#0B0618", "#17102E", "#2B2252", "#7C3AED", "#FFFFFF", "#9A93B8"
+BG, PANEL, LINE, ACC, FG, MUTED = "#000000", "#141414", "#2A2A2A", "#7C3AED", "#FFFFFF", "#9B9B9B"
+
+RU_ON = True
+RU = {
+    "Select folder…": "Выбрать папку…", "Select ZIP…": "Выбрать ZIP…", "All": "Все", "None": "Снять",
+    " 1. Project ": " 1. Проект ", " 2. Repository ": " 2. Репозиторий ", " 3. APK options (only for Build APK) ": " 3. Параметры APK (только для «Build APK») ",
+    "My repositories": "Мои репозитории", "New repository…": "Новый репозиторий…", "Commit message (empty = default)": "Название коммита (пусто = по умолчанию)",
+    "Replace repo contents (removes other files)": "Заменить содержимое (удалит остальные файлы)", "App name": "Название приложения", "Version": "Версия",
+    "Package (empty = auto)": "Package (пусто = авто)", "Icon…": "Иконка…", "Splash screen": "Заставка", "Full screen": "Полный экран",
+    "Upload files only": "Только загрузить файлы", "Build APK": "Собрать APK", "Settings": "Настройки", "Devices…": "Устройства…", "Devices": "Устройства",
+    "No project selected": "Проект не выбран", "File (double-click to include/exclude)": "Файл (двойной клик — включить/исключить)", "KB": "КБ",
+    "GitHub login": "Логин GitHub", "Token (saved - leave empty to keep)": "Токен (сохранён — пусто = оставить)", "Token (repo + workflow)": "Токен (repo + workflow)",
+    "Stored encrypted for your Windows account (DPAPI).": "Хранится зашифрованно для вашей учётной записи Windows (DPAPI).", "Save": "Сохранить", "Remove token": "Удалить токен",
+    "Restart the app to apply the language.": "Перезапустите приложение, чтобы применить язык.", "Project": "Проект", "Repository": "Репозиторий", "Replace": "Замена",
+    "Select a folder or ZIP first.": "Сначала выберите папку или ZIP.", "No files selected.": "Файлы не выбраны.", "Make it private?": "Сделать приватным?", "Name:": "Название:",
+    "New repository": "Новый репозиторий", "Sensitive file": "Секретный файл",
+    "Choose or enter a repository, e.g. https://github.com/USER/REPO.git": "Выберите или введите репозиторий, например https://github.com/ЛОГИН/РЕПО.git",
+    "Package must look like com.name.app; version: letters, digits, . _ -": "Package должен быть вида com.name.app; версия: буквы, цифры, . _ -",
+    "Connecting to GitHub…": "Подключение к GitHub…", "Starting build in GitHub Actions…": "Запуск сборки в GitHub Actions…", "Downloading APK…": "Скачивание APK…",
+    "Repositories loaded.": "Список репозиториев загружен.", "New empty repository": "Новый пустой репозиторий", "Empty repository": "Пустой репозиторий",
+    "Repository not found": "Репозиторий не найден", "Nothing to upload": "Нечего загружать", "Parsing project files": "Разбор файлов проекта", "Building resources": "Сборка ресурсов",
+    "Compiling APK": "Компиляция APK", "Publishing": "Публикация", "waiting…": "ожидание…", "just now": "только что", "Device": "Устройство", "Platform": "Платформа",
+    "Last seen": "Был в сети", "Inbox: file": "Входящие: файл", "From": "От", "Refresh": "Обновить", "Send file…": "Отправить файл…", "Send project ZIP": "Отправить проект ZIP",
+    "Download": "Скачать", "File": "Файл", "Devices signed in to the same GitHub account (via private repo c2a-sync)": "Устройства с одним аккаунтом GitHub (через приватный репозиторий c2a-sync)",
+}
+_RX = [
+    (r"(\d+) of (\d+) files · (.*) MB", lambda m: f"{m[1]} из {m[2]} файлов · {m[3]} МБ"), (r"Last commit: (.*) · (.*)", lambda m: f"Последний коммит: {m[1]} · {m[2]}"),
+    (r"Uploading files… (\d+)/(\d+)", lambda m: f"Загрузка файлов… {m[1]}/{m[2]}"), (r"\[(\d+)/(\d+)\] (.*)", lambda m: f"[{m[1]}/{m[2]}] {T(m[3])}"),
+    (r"Uploaded: (.*)", lambda m: f"Загружено: {m[1]}"), (r"APK saved: (.*)", lambda m: f"APK сохранён: {m[1]}"), (r"Sent to (.*)", lambda m: f"Отправлено: {m[1]}"),
+    (r"Saved: (.*)", lambda m: f"Сохранено: {m[1]}"), (r"Repository created: (.*)", lambda m: f"Репозиторий создан: {m[1]}"),
+    (r"(\d+) min ago", lambda m: f"{m[1]} мин назад"), (r"(\d+) h ago", lambda m: f"{m[1]} ч назад"), (r"(\d+) d ago", lambda m: f"{m[1]} дн назад"),
+    (r"ALL other files in (.*) will be removed\. Continue\?", lambda m: f"ВСЕ остальные файлы в {m[1]} будут удалены. Продолжить?"),
+    (r"(.*)\nExclude it \(double-click\) and try again\.", lambda m: f"{m[1]}\nИсключите его (двойной клик) и повторите."),
+    (r"Repository (.*) not found\. Create it first\.", lambda m: f"Репозиторий {m[1]} не найден. Сначала создайте его."),
+    (r"A token/secret key was found in (.*)\. Upload stopped\.", lambda m: f"В файле {m[1]} найден токен или секретный ключ. Загрузка остановлена."),
+    (r"Build failed\. Logs: (.*)", lambda m: f"Сборка не удалась. Логи: {m[1]}"), (r"File is larger than 20 MB: (.*)", lambda m: f"Файл больше 20 МБ: {m[1]}"),
+]
+_RX = [(re.compile(p), f) for p, f in _RX]
+
+
+def T(s):
+    if not RU_ON or not isinstance(s, str):
+        return s
+    for pre in ("✖ ", "✔ "):
+        if s.startswith(pre):
+            return pre + T(s[2:])
+    if s in RU:
+        return RU[s]
+    for rx, f in _RX:
+        m = rx.fullmatch(s)
+        if m:
+            return f(m)
+    return s
+
+
+for _n in ("showerror", "showinfo", "askyesno"):
+    setattr(messagebox, _n, (lambda f: lambda t, m, **k: f(T(t), T(m), **k))(getattr(messagebox, _n)))
+_ask = simpledialog.askstring
+simpledialog.askstring = lambda t, p, **k: _ask(T(t), T(p), **k)
+
+
+def translate(w):  # переводит подписи всех виджетов окна
+    try:
+        t = w.cget("text")
+        if t and T(t) != t:
+            w.configure(text=T(t))
+    except Exception:
+        pass
+    for c in w.winfo_children():
+        translate(c)
+
+
+def ago(t):
+    m = (time.time() - t) / 60
+    return "just now" if m < 2 else f"{int(m)} min ago" if m < 60 else f"{int(m / 60)} h ago" if m < 1440 else f"{int(m / 1440)} d ago"
 
 
 def junk(n):
@@ -88,6 +162,9 @@ def load_cfg():
         return json.load(open(CFG, encoding="utf-8"))
     except Exception:
         return {}
+
+
+RU_ON = load_cfg().get("ru", True)
 
 
 # ───────── работа с файлами ─────────
@@ -344,6 +421,67 @@ class GH:
         prog(1.0)
 
 
+
+# ───────── устройства одного аккаунта: связь через приватный репозиторий c2a-sync ─────────
+SYNC = "c2a-sync"
+
+
+def sync_base(gh):
+    base = f"{API}/repos/{gh.user()}/{SYNC}"
+    c, _ = gh.req("GET", base)
+    if c == 404:
+        c, _ = gh.req("POST", f"{API}/user/repos", {"name": SYNC, "private": True, "auto_init": True, "description": "Code2APK device sync"})
+        if c != 201:
+            raise RuntimeError(f"Cannot create {SYNC} ({c})")
+        time.sleep(3)
+    elif c != 200:
+        raise RuntimeError(f"GitHub error {c}")
+    return base
+
+
+def sync_refresh(gh, did, name):
+    base = sync_base(gh)
+    me = f"{base}/contents/devices/{did}.json"
+    c, cur = gh.req("GET", me)
+    body = {"message": "seen", "content": base64.b64encode(json.dumps({"name": name, "platform": "windows", "seen": int(time.time())}).encode()).decode()}
+    if c == 200:
+        body["sha"] = cur["sha"]
+    gh.req("PUT", me, body)
+    devs, inbox = [], []
+    c, lst = gh.req("GET", f"{base}/contents/devices")
+    for f in (lst if c == 200 else []):
+        i = f["name"][:-5]
+        if i == did:
+            continue
+        c, r = gh.req("GET", f["url"])
+        if c == 200:
+            o = json.loads(base64.b64decode(r["content"]))
+            devs.append((i, o.get("name", i), o.get("platform", "?"), o.get("seen", 0)))
+    c, lst = gh.req("GET", f"{base}/contents/inbox/{did}")
+    for f in (lst if c == 200 else []):
+        p = f["name"].split("__", 2)
+        inbox.append((f["name"], f["size"], f["sha"], p[1] if len(p) == 3 else "?", p[2] if len(p) == 3 else f["name"]))
+    return devs, inbox
+
+
+def sync_send(gh, to, frm, fname, data):
+    if len(data) > MAX_FILE:
+        raise RuntimeError("File is larger than 20 MB")
+    base = sync_base(gh)
+    safe, frm = re.sub(r"[^\w.-]", "_", fname), re.sub(r"[^\w.-]", "_", frm).replace("__", "_")
+    c, _ = gh.req("PUT", f"{base}/contents/inbox/{to}/{int(time.time())}__{frm}__{safe}", {"message": "send", "content": base64.b64encode(data).decode()})
+    if c not in (200, 201):
+        raise RuntimeError(f"Send failed ({c})")
+
+
+def sync_receive(gh, did, f, out):
+    url = f"{sync_base(gh)}/contents/inbox/{did}/{f[0]}"
+    rq = urllib.request.Request(url, headers={"Authorization": "Bearer " + gh.tok, "Accept": "application/vnd.github.raw+json", "User-Agent": "Code2APK"})
+    with urllib.request.urlopen(rq, timeout=300) as r, open(out, "wb") as o:
+        shutil.copyfileobj(r, o)
+    gh.req("DELETE", url, {"message": "received", "sha": f[2]})
+
+
 # ───────── интерфейс ─────────
 class App(tk.Tk):
     def __init__(self):
@@ -355,6 +493,7 @@ class App(tk.Tk):
         self.cfg, self.token = load_cfg(), load_token()
         self.files, self.excl, self.busy = {}, set(), False
         self._rep = False
+        self.proj_name = "project"
         self.q = queue.Queue()
         self.v = {k: tk.StringVar(value=self.cfg.get(k, d)) for k, d in
                   [("repo", ""), ("msg", ""), ("name", "My App"), ("ver", "1.0.0"), ("pkg", ""), ("icon", "")]}
@@ -362,8 +501,10 @@ class App(tk.Tk):
         self.splash = tk.BooleanVar(value=self.cfg.get("splash", True))
         self.full = tk.BooleanVar(value=self.cfg.get("full", False))
         self.note = tk.StringVar()
-        self.proj = tk.StringVar(value="No project selected")
+        self.proj = tk.StringVar(value=T("No project selected"))
         self.ui()
+        translate(self)
+        self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(100, self.pump)
         if not self.token:
             self.after(400, self.settings)
@@ -387,13 +528,14 @@ class App(tk.Tk):
         tk.Label(top, text="</> Code2", bg=BG, fg=FG, font=("Segoe UI", 18, "bold")).pack(side="left")
         tk.Label(top, text="APK", bg=BG, fg="#A855F7", font=("Segoe UI", 18, "bold")).pack(side="left")
         ttk.Button(top, text="Settings", command=self.settings).pack(side="right")
+        ttk.Button(top, text="Devices…", command=self.devices).pack(side="right", padx=6)
         body = ttk.Frame(self, padding=(14, 0))
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=3)
         body.columnconfigure(1, weight=2)
         body.rowconfigure(0, weight=1)
         # проект
-        p = ttk.LabelFrame(body, text=" Project ", padding=10)
+        p = ttk.LabelFrame(body, text=" 1. Project ", padding=10)
         p.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         row = ttk.Frame(p)
         row.pack(fill="x")
@@ -404,14 +546,14 @@ class App(tk.Tk):
         tk.Label(p, textvariable=self.proj, bg=BG, fg=MUTED, anchor="w").pack(fill="x", pady=6)
         self.tree = ttk.Treeview(p, columns=("use", "path", "size"), show="headings", selectmode="none")
         for c, t, w in (("use", "", 34), ("path", "File (double-click to include/exclude)", 380), ("size", "KB", 70)):
-            self.tree.heading(c, text=t)
+            self.tree.heading(c, text=T(t))
             self.tree.column(c, width=w, stretch=(c == "path"))
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<Double-1>", self.toggle)
         # репозиторий и APK
         r = ttk.Frame(body)
         r.grid(row=0, column=1, sticky="nsew")
-        g = ttk.LabelFrame(r, text=" Repository ", padding=10)
+        g = ttk.LabelFrame(r, text=" 2. Repository ", padding=10)
         g.pack(fill="x")
         self.combo = ttk.Combobox(g, textvariable=self.v["repo"])
         self.combo.pack(fill="x")
@@ -424,7 +566,7 @@ class App(tk.Tk):
         ttk.Label(g, text="Commit message (empty = default)").pack(anchor="w", pady=(8, 2))
         ttk.Entry(g, textvariable=self.v["msg"]).pack(fill="x")
         ttk.Checkbutton(g, text="Replace repo contents (removes other files)", variable=self.clean).pack(anchor="w", pady=6)
-        a = ttk.LabelFrame(r, text=" APK options ", padding=10)
+        a = ttk.LabelFrame(r, text=" 3. APK options (only for Build APK) ", padding=10)
         a.pack(fill="x", pady=8)
         for i, (lab, k) in enumerate((("App name", "name"), ("Version", "ver"), ("Package (empty = auto)", "pkg"))):
             ttk.Label(a, text=lab).grid(row=i, column=0, sticky="w", pady=2)
@@ -462,7 +604,7 @@ class App(tk.Tk):
                     if m[2] and self._rep:
                         self.logbox.delete("end-2l", "end-1l")
                     self._rep = m[2]
-                    self.logbox.insert("end", m[1] + "\n")
+                    self.logbox.insert("end", T(m[1]) + "\n")
                     self.logbox.see("end")
                     self.logbox.config(state="disabled")
                 elif m[0] == "prog":
@@ -473,7 +615,12 @@ class App(tk.Tk):
                 elif m[0] == "repo":
                     self.v["repo"].set(m[1])
                 elif m[0] == "note":
-                    self.note.set(m[1])
+                    self.note.set(T(m[1]))
+                elif m[0] == "dev":
+                    try:
+                        self.dev_fill(*m[1])
+                    except Exception:
+                        pass
                 elif m[0] == "idle":
                     self.busy = False
                     self.b1.state(["!disabled"])
@@ -501,6 +648,97 @@ class App(tk.Tk):
                 self.q.put(("idle",))
         threading.Thread(target=run, daemon=True).start()
 
+
+    # ── устройства ──
+    def dev_id(self):
+        if "did" not in self.cfg:
+            self.cfg["did"] = uuid.uuid4().hex[:8]
+            self.save_cfg()
+        return self.cfg["did"]
+
+    def devices(self):
+        if not self.need_token():
+            return
+        w = tk.Toplevel(self)
+        w.title("Devices")
+        w.configure(bg=BG, padx=14, pady=12)
+        w.geometry("720x580")
+        ttk.Label(w, text="Devices signed in to the same GitHub account (via private repo c2a-sync)").pack(anchor="w")
+        dv = ttk.Treeview(w, columns=("n", "p", "s"), show="headings", height=6, selectmode="browse")
+        for c, t, wd in (("n", "Device", 260), ("p", "Platform", 120), ("s", "Last seen", 200)):
+            dv.heading(c, text=T(t))
+            dv.column(c, width=wd)
+        dv.pack(fill="x", pady=6)
+        bar = ttk.Frame(w)
+        bar.pack(fill="x", pady=(0, 8))
+        inb = ttk.Treeview(w, columns=("f", "w", "k"), show="headings", height=6, selectmode="browse")
+        for c, t, wd in (("f", "Inbox: file", 320), ("w", "From", 200), ("k", "KB", 80)):
+            inb.heading(c, text=T(t))
+            inb.column(c, width=wd)
+        data = {"d": [], "i": []}
+
+        def fill(devs, ins):
+            data["d"], data["i"] = devs, ins
+            dv.delete(*dv.get_children())
+            inb.delete(*inb.get_children())
+            for i, d in enumerate(devs):
+                dv.insert("", "end", iid=str(i), values=(d[1], d[2], T(ago(d[3]))))
+            for i, f in enumerate(ins):
+                inb.insert("", "end", iid=str(i), values=(f[4], f[3], f"{f[1] / 1024:.1f}"))
+        self.dev_fill = fill
+
+        def bg(fn):
+            def run():
+                try:
+                    fn()
+                except Exception as e:
+                    self.log("✖ " + str(e))
+            threading.Thread(target=run, daemon=True).start()
+
+        def sel(tv, key):
+            s = tv.selection()
+            return data[key][int(s[0])] if s else None
+
+        def refresh():
+            bg(lambda: self.q.put(("dev", sync_refresh(GH(self.token), self.dev_id(), socket.gethostname()))))
+
+        def send_file():
+            d = sel(dv, "d")
+            p = d and filedialog.askopenfilename(title="File")
+            if p:
+                bg(lambda: (sync_send(GH(self.token), d[0], socket.gethostname(), os.path.basename(p), open(p, "rb").read()), self.log(f"✔ Sent to {d[1]}")))
+
+        def send_proj():
+            d = sel(dv, "d")
+            if not d or not self.files:
+                return
+            bo = io.BytesIO()
+            with zipfile.ZipFile(bo, "w", zipfile.ZIP_DEFLATED) as z:
+                for rel, full in self.files.items():
+                    if rel not in self.excl:
+                        z.write(full, rel)
+            bg(lambda: (sync_send(GH(self.token), d[0], socket.gethostname(), self.proj_name + ".zip", bo.getvalue()), self.log(f"✔ Sent to {d[1]}")))
+
+        def recv():
+            f = sel(inb, "i")
+            if not f:
+                return
+            dl = os.path.join(os.path.expanduser("~"), "Downloads")
+            os.makedirs(dl, exist_ok=True)
+            out = os.path.join(dl, f[4])
+
+            def job():
+                sync_receive(GH(self.token), self.dev_id(), f, out)
+                self.log(f"✔ Saved: {out}")
+                self.q.put(("dev", sync_refresh(GH(self.token), self.dev_id(), socket.gethostname())))
+            bg(job)
+        for t, fn in (("Refresh", refresh), ("Send file…", send_file), ("Send project ZIP", send_proj)):
+            ttk.Button(bar, text=t, command=fn).pack(side="left", padx=(0, 6))
+        inb.pack(fill="x")
+        ttk.Button(w, text="Download", style="Acc.TButton", command=recv).pack(fill="x", pady=8)
+        translate(w)
+        refresh()
+
     # ── проект ──
     def pick_dir(self):
         p = filedialog.askdirectory(title="Select project folder")
@@ -513,6 +751,7 @@ class App(tk.Tk):
     def load(self, path):
         try:
             name, self.files = stage_from(path)
+            self.proj_name = name
         except Exception as e:
             return messagebox.showerror("Project", str(e))
         self.excl.clear()
@@ -525,7 +764,7 @@ class App(tk.Tk):
         for rel, full in sorted(self.files.items()):
             self.tree.insert("", "end", iid=rel, values=("✘" if rel in self.excl else "✔", rel, f"{os.path.getsize(full) / 1024:.1f}"))
         tot = sum(os.path.getsize(f) for f in self.files.values())
-        self.proj.set(f"{len(self.files) - len(self.excl)} of {len(self.files)} files · {tot / 1048576:.1f} MB")
+        self.proj.set(T(f"{len(self.files) - len(self.excl)} of {len(self.files)} files · {tot / 1048576:.1f} MB"))
 
     def toggle(self, e):
         i = self.tree.identify_row(e.y)
@@ -554,6 +793,8 @@ class App(tk.Tk):
         ttk.Label(w, text="Token (saved - leave empty to keep)" if self.token else "Token (repo + workflow)").pack(anchor="w")
         ttk.Entry(w, textvariable=tk_, show="•", width=44).pack(fill="x")
         tk.Label(w, text="Stored encrypted for your Windows account (DPAPI).", bg=BG, fg=MUTED).pack(anchor="w", pady=6)
+        ru = tk.BooleanVar(value=RU_ON)
+        ttk.Checkbutton(w, text="Русский язык", variable=ru).pack(anchor="w")
 
         def save():
             t = tk_.get().strip() or self.token
@@ -562,13 +803,25 @@ class App(tk.Tk):
             except Exception as e:
                 return messagebox.showerror("Settings", str(e), parent=w)
             self.cfg["login"] = lg.get().strip() or who
+            changed = ru.get() != RU_ON
+            self.cfg["ru"] = ru.get()
             save_token(t)
             self.token = t
             self.save_cfg()
+            if changed:
+                messagebox.showinfo("Settings", "Restart the app to apply the language.")
             w.destroy()
         ttk.Button(w, text="Save", style="Acc.TButton", command=save).pack(fill="x", pady=(4, 0))
         if self.token:
             ttk.Button(w, text="Remove token", command=lambda: (save_token(""), setattr(self, "token", ""), w.destroy())).pack(fill="x", pady=6)
+        translate(w)
+
+    def close(self):
+        try:
+            self.save_cfg()
+        except Exception:
+            pass
+        os._exit(0)  # ничего не остаётся работать в фоне после закрытия окна
 
     def save_cfg(self):
         self.cfg.update(repo=self.v["repo"].get(), ver=self.v["ver"].get(), splash=self.splash.get(), full=self.full.get())

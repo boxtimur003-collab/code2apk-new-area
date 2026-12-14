@@ -28,12 +28,16 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 val SKIP_DIRS = setOf(".git", "node_modules", ".gradle", "__MACOSX")
 fun junk(n: String) = n == ".DS_Store" || n == "Thumbs.db" || n == "desktop.ini" || n.endsWith("~") || n.endsWith(".swp")
 class FileRow(val path: String, val size: Long)
 class RepoInfo(val name: String, val url: String, val priv: Boolean)
+class Device(val id: String, val name: String, val platform: String, val seen: Long)
+class InFile(val name: String, val size: Long, val sha: String, val from: String, val label: String)
 
 fun autoPkg(name: String): String {
     var x = name.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }
@@ -69,6 +73,10 @@ class AppState(val ctx: Context) {
     val files = mutableStateListOf<FileRow>()
     val excluded = mutableStateListOf<String>()
     val repos = mutableStateListOf<RepoInfo>()
+    val devices = mutableStateListOf<Device>()
+    val inbox = mutableStateListOf<InFile>()
+    val deviceId: String get() = p.getString("did", null) ?: java.util.UUID.randomUUID().toString().take(8).also { p.edit().putString("did", it).apply() }
+    val deviceName: String get() = android.os.Build.MODEL ?: "Android"
     var showRepos by mutableStateOf(false)
     var showNewRepo by mutableStateOf(false)
     var repoNote by mutableStateOf("")
@@ -88,9 +96,16 @@ class AppState(val ctx: Context) {
             .putBoolean("splash", splash).putBoolean("full", full).apply()
     }
 
-    fun toast(s: String) = Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, s, Toast.LENGTH_LONG).show() }
+    fun toast(s: String) = Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, tr(s), Toast.LENGTH_LONG).show() }
 
     fun openSettings() { prev = screen; screen = "settings" }
+
+    init { Th.black = p.getBoolean("black", true); Th.ru = p.getBoolean("ru", true) }
+    fun setBlack(v: Boolean) { Th.black = v; p.edit().putBoolean("black", v).apply() }
+    fun setRu(v: Boolean) { Th.ru = v; p.edit().putBoolean("ru", v).apply() }
+
+    // при закрытии приложения всё останавливается, фоновых служб нет
+    fun shutdown() { scope.cancel() }
 
     fun back() {
         when (screen) {
@@ -216,6 +231,50 @@ class AppState(val ctx: Context) {
     fun loadRepos() = launchIo { val l = Gh.listRepos(token); repos.clear(); repos.addAll(l) }
     fun refreshNote() = launchIo { repoNote = Gh.lastCommit(token, Gh.slug(repoUrl, login) ?: "") }
     fun pickRepo(r: RepoInfo) { repoUrl = r.url; showRepos = false; refreshNote() }
+
+    // ───── устройства одного аккаунта: связь через приватный репозиторий c2a-sync ─────
+    fun syncRefresh() = launchIo { Gh.syncRefresh(this@AppState) }
+
+    private fun nameOf(uri: Uri): String {
+        var n = "file"
+        ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) { val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (i >= 0) n = c.getString(i) }
+        }
+        return n
+    }
+
+    fun sendFile(to: Device, uri: Uri) = launchIo {
+        val data = ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+        Gh.send(this@AppState, to.id, nameOf(uri), data)
+        toast("Sent to ${to.name}")
+    }
+
+    fun sendProject(to: Device) = launchIo {
+        val bo = ByteArrayOutputStream()
+        ZipOutputStream(bo).use { z ->
+            for (f in files) if (f.path !in excluded) {
+                z.putNextEntry(ZipEntry(f.path)); File(stageDir, f.path).inputStream().use { it.copyTo(z) }; z.closeEntry()
+            }
+        }
+        Gh.send(this@AppState, to.id, projName.replace(' ', '_') + ".zip", bo.toByteArray())
+        toast("Sent to ${to.name}")
+    }
+
+    fun receive(f: InFile) = launchIo {
+        val out = File(ctx.cacheDir, "recv.bin")
+        Gh.receive(this@AppState, f, out)
+        val v = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, f.label)
+            put(MediaStore.Downloads.MIME_TYPE, java.net.URLConnection.guessContentTypeFromName(f.label) ?: "application/octet-stream")
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        }
+        ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)?.let { u ->
+            ctx.contentResolver.openOutputStream(u)?.use { o -> out.inputStream().use { i -> i.copyTo(o) } }
+        }
+        out.delete()
+        toast("Saved: Downloads/${f.label}")
+        Gh.syncRefresh(this@AppState)
+    }
     fun createRepo(name: String, priv: Boolean, desc: String) = launchIo {
         repoUrl = Gh.createRepo(token, name, priv, desc)
         showNewRepo = false; repoNote = "New empty repository"
@@ -231,7 +290,7 @@ class AppState(val ctx: Context) {
         begin("push")
         scope.launch(Dispatchers.IO) {
             try {
-                val r = Gh.push(this@AppState, false)
+                val r = runInterruptible { Gh.push(this@AppState, false) }
                 resultUrl = "https://github.com/${r.slug}/tree/${r.branch}"
                 screen = "pushed"
             } catch (e: Exception) { error = e.message ?: e.toString() }
@@ -241,7 +300,7 @@ class AppState(val ctx: Context) {
     fun startBuild() {
         begin("apk")
         scope.launch(Dispatchers.IO) {
-            try { Gh.build(this@AppState); screen = "done" }
+            try { runInterruptible { Gh.build(this@AppState) }; screen = "done" }
             catch (e: Exception) { error = e.message ?: e.toString() }
         }
     }
@@ -287,6 +346,7 @@ object Gh {
     private val SECRET = Regex("ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|gho_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
     private fun req(m: String, url: String, tok: String, body: String? = null): Resp {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException("cancelled")
         val c = URL(url).openConnection() as HttpURLConnection
         c.requestMethod = m
         c.connectTimeout = 30000
@@ -477,6 +537,88 @@ object Gh {
         }
         prog(1f)
         return PushResult(slug, branch, sha)
+    }
+
+    private const val SYNC = "c2a-sync"
+    private fun b64(b: ByteArray) = Base64.encodeToString(b, Base64.NO_WRAP)
+
+    private fun syncBase(s: AppState): String {
+        val tok = s.token.trim()
+        if (tok.isEmpty()) throw IOException("Add your GitHub token in Settings first")
+        val base = "https://api.github.com/repos/${verify(tok)}/$SYNC"
+        val r = req("GET", base, tok)
+        if (r.code == 404) {
+            val c = req("POST", "https://api.github.com/user/repos", tok,
+                JSONObject().put("name", SYNC).put("private", true).put("auto_init", true).put("description", "Code2APK device sync").toString())
+            if (c.code != 201) throw IOException("Cannot create $SYNC (${c.code})")
+            Thread.sleep(3000)
+        } else if (r.code != 200) throw IOException("GitHub error ${r.code}")
+        return base
+    }
+
+    fun syncRefresh(s: AppState) {
+        val tok = s.token.trim()
+        val base = syncBase(s)
+        val id = s.deviceId
+        val mine = "$base/contents/devices/$id.json"
+        val cur = req("GET", mine, tok)
+        val info = JSONObject().put("name", s.deviceName).put("platform", "android").put("seen", System.currentTimeMillis() / 1000).toString()
+        val put = JSONObject().put("message", "seen").put("content", b64(info.toByteArray()))
+        if (cur.code == 200) put.put("sha", JSONObject(cur.text).getString("sha"))
+        req("PUT", mine, tok, put.toString())
+
+        val ds = ArrayList<Device>()
+        val dl = req("GET", "$base/contents/devices", tok)
+        if (dl.code == 200) {
+            val a = JSONArray(dl.text)
+            for (i in 0 until a.length()) {
+                val f = a.getJSONObject(i)
+                val did = f.getString("name").removeSuffix(".json")
+                if (did == id) continue
+                val r = req("GET", f.getString("url"), tok)
+                if (r.code != 200) continue
+                val o = JSONObject(String(Base64.decode(JSONObject(r.text).getString("content"), Base64.DEFAULT)))
+                ds.add(Device(did, o.optString("name", did), o.optString("platform", "?"), o.optLong("seen")))
+            }
+        }
+        val ins = ArrayList<InFile>()
+        val il = req("GET", "$base/contents/inbox/$id", tok)
+        if (il.code == 200) {
+            val a = JSONArray(il.text)
+            for (i in 0 until a.length()) {
+                val f = a.getJSONObject(i)
+                val n = f.getString("name")
+                val parts = n.split("__", limit = 3)
+                ins.add(
+                    if (parts.size == 3) InFile(n, f.getLong("size"), f.getString("sha"), parts[1], parts[2])
+                    else InFile(n, f.getLong("size"), f.getString("sha"), "?", n)
+                )
+            }
+        }
+        s.devices.clear(); s.devices.addAll(ds); s.inbox.clear(); s.inbox.addAll(ins)
+    }
+
+    fun send(s: AppState, toId: String, fileName: String, data: ByteArray) {
+        if (data.size > MAX_FILE) throw IOException("File is larger than 20 MB")
+        val tok = s.token.trim()
+        val base = syncBase(s)
+        val safe = fileName.replace(Regex("[^\\w.-]"), "_")
+        val from = s.deviceName.replace(Regex("[^\\w.-]"), "_").replace("__", "_")
+        val name = "${System.currentTimeMillis() / 1000}__${from}__$safe"
+        val r = call("PUT", "$base/contents/inbox/$toId/$name", tok, JSONObject().put("message", "send").put("content", b64(data)).toString())
+        if (r.code !in 200..201) throw IOException("Send failed (${r.code})")
+    }
+
+    fun receive(s: AppState, f: InFile, out: File) {
+        val tok = s.token.trim()
+        val url = "${syncBase(s)}/contents/inbox/${s.deviceId}/${f.name}"
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.setRequestProperty("Authorization", "Bearer $tok")
+        c.setRequestProperty("Accept", "application/vnd.github.raw+json")
+        if (c.responseCode != 200) throw IOException("Download failed (${c.responseCode})")
+        c.inputStream.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
+        c.disconnect()
+        req("DELETE", url, tok, JSONObject().put("message", "received").put("sha", f.sha).toString())
     }
 
     private fun modeOf(p: String): String {
