@@ -652,6 +652,64 @@ def center(win, w, h, parent=None):
     win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
 
 
+def work_area(win):
+    """Свободная часть экрана (без панели задач): x, y, ширина, высота."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            r = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+        except Exception:
+            pass
+    return 0, 0, win.winfo_screenwidth(), win.winfo_screenheight()
+
+
+def fit(win, w, h):
+    """Ставит окно по центру, не больше свободной части экрана."""
+    x, y, sw, sh = work_area(win)
+    w, h = min(w, sw - S(16)), min(h, sh - S(40))  # запас на рамку и заголовок окна
+    win.geometry(f"{w}x{h}+{x + max(0, (sw - w) // 2)}+{y + max(0, (sh - h - S(40)) // 2)}")
+    return w, h
+
+
+class Scroll(tk.Frame):
+    """Колонка с вертикальной прокруткой; содержимое кладётся в self.body."""
+
+    def __init__(self, master):
+        super().__init__(master, bg=BG)
+        self.cv = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0, width=1, height=1, yscrollincrement=S(30))
+        self.sb = ttk.Scrollbar(self, orient="vertical", command=self.cv.yview)
+        self.cv.configure(yscrollcommand=self.sb.set)
+        self.cv.grid(row=0, column=0, sticky="nsew")
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.body = tk.Frame(self.cv, bg=BG)
+        self.win = self.cv.create_window((0, 0), window=self.body, anchor="nw")
+        self.body.bind("<Configure>", self.update_area)
+        self.cv.bind("<Configure>", self.update_area)
+
+    def overflow(self):
+        return self.body.winfo_reqheight() > self.cv.winfo_height()
+
+    def update_area(self, e=None):
+        self.cv.itemconfigure(self.win, width=self.cv.winfo_width())
+        self.cv.configure(scrollregion=(0, 0, self.cv.winfo_width(), self.body.winfo_reqheight()))
+        if self.overflow():
+            self.sb.grid(row=0, column=1, sticky="ns", padx=(S(4), 0))
+        else:  # всё помещается — полоса не нужна
+            self.sb.grid_remove()
+            self.cv.yview_moveto(0)
+
+    def wheel(self, e):
+        w = self.winfo_containing(e.x_root, e.y_root)
+        if w is None or not (str(w) + ".").startswith(str(self) + ".") or not self.overflow():
+            return
+        up = e.num == 4 or e.delta > 0
+        self.cv.yview_scroll(-2 if up else 2, "units")
+
+
 class Btn(tk.Canvas):
     """Кнопка со скруглением и плавной подсветкой."""
 
@@ -888,7 +946,7 @@ class RepoPicker:
         self.top.bind("<Down>", lambda e: self.move(1))
         self.top.bind("<Return>", lambda e: self.pick(self.sel))
         self.top.bind("<Button-1>", self.outside)
-        self.cv.bind_all("<MouseWheel>", lambda e: self.cv.yview_scroll(-1 * (e.delta // 120), "units"))
+        self.top.bind("<MouseWheel>", lambda e: self.cv.yview_scroll(-1 * (e.delta // 120), "units"))
         self.render()
         try:
             self.top.attributes("-alpha", 0.0)
@@ -908,7 +966,6 @@ class RepoPicker:
     def close(self):
         self.app.picker = None
         try:
-            self.cv.unbind_all("<MouseWheel>")
             self.top.grab_release()
             self.top.destroy()
         except Exception:
@@ -1102,6 +1159,8 @@ class App:
         self.note, self.proj = sv(), sv(value=T("No project selected"))
         self.upd_state, self.upd_info = "", None
         self.build_ui()
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_all(ev, lambda e: self.side.wheel(e), add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.pump()
         Splash(self)
@@ -1112,9 +1171,8 @@ class App:
     def reveal(self, info, err=False):
         self.upd_info = info
         self.upd_state = "update" if info else ("" if err or not (BUILD and self.update_repo()) else "latest")
-        w, h = S(1120), S(820)
-        center(self.root, w, h)
-        self.root.minsize(S(980), S(720))
+        w, h = fit(self.root, S(1120), S(820))
+        self.root.minsize(min(S(980), w), min(S(560), h))
         try:
             self.root.attributes("-alpha", 0.0)
         except Exception:
@@ -1151,6 +1209,8 @@ class App:
         Btn(head, "Settings", self.settings, width=120, bg=BG).pack(side="right")
         Btn(head, "Devices", self.devices, width=120, bg=BG).pack(side="right", padx=S(8))
         Btn(head, "EN" if RU_ON else "RU", self.toggle_lang, width=56, bg=BG, raw=True).pack(side="right")
+        bt = tk.Frame(r, bg=BG)
+        bt.pack(side="bottom", fill="x", padx=S(26), pady=S(14))
         body = tk.Frame(r, bg=BG)
         body.pack(fill="both", expand=True, padx=S(26))
         body.columnconfigure(0, weight=5, uniform="c")
@@ -1166,9 +1226,10 @@ class App:
         Btn(row, "None", lambda: self.mark(True), width=70).pack(side="right")
         Btn(row, "All", lambda: self.mark(False), width=70).pack(side="right", padx=S(8))
         tk.Label(pb, textvariable=self.proj, bg=CARD, fg=MUTED, font=FONT_S, anchor="w").pack(fill="x", pady=(S(10), S(6)))
+        lbl(pb, "Double-click a file to include or exclude it", fg=MUTED, font=FONT_S, bg=CARD).pack(side="bottom", anchor="w", pady=(S(6), 0))
         tw = tk.Frame(pb, bg=CARD)
         tw.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(tw, columns=("use", "path", "size"), show="headings", selectmode="none", style="C.Treeview")
+        self.tree = ttk.Treeview(tw, columns=("use", "path", "size"), show="headings", selectmode="none", height=3, style="C.Treeview")
         for c, t, wd, st in (("use", "", 40, False), ("path", "File", 360, True), ("size", "KB", 80, False)):
             self.tree.heading(c, text=T(t), anchor="w")
             self.tree.column(c, width=S(wd), stretch=st, anchor="w")
@@ -1178,10 +1239,14 @@ class App:
         self.tree.pack(side="left", fill="both", expand=True)
         self.tree.tag_configure("off", foreground="#5A5A5A")
         self.tree.bind("<Double-1>", self.toggle)
-        lbl(pb, "Double-click a file to include or exclude it", fg=MUTED, font=FONT_S, bg=CARD).pack(anchor="w", pady=(S(6), 0))
         # правая колонка
         rc = tk.Frame(body, bg=BG)
         rc.grid(row=0, column=1, sticky="nsew", padx=(S(8), 0))
+        act = tk.Frame(rc, bg=BG)
+        act.pack(side="bottom", fill="x", pady=(S(10), 0))
+        self.side = Scroll(rc)
+        self.side.pack(fill="both", expand=True)
+        rc = self.side.body
         gc, gb = card(rc, 2, "Repository")
         gc.pack(fill="x")
         sel = tk.Frame(gb, bg=LINE, padx=1, pady=1, cursor="hand2")
@@ -1208,7 +1273,7 @@ class App:
         lbl(col, "Replace all repository contents", bg=CARD).pack(anchor="w")
         lbl(col, "Removes files that are not in the project", fg=MUTED, font=FONT_S, bg=CARD).pack(anchor="w")
         ac, ab = card(rc, 3, "APK options", "only for «Build APK»")
-        ac.pack(fill="x", pady=S(12))
+        ac.pack(fill="x", pady=(S(12), 0))
         for lab, v in (("App name", self.name), ("Version", self.ver), ("Package (empty = auto)", self.pkg)):
             lbl(ab, lab, bg=CARD).pack(anchor="w", pady=(S(4), S(3)))
             ew, _ = entry(ab, v)
@@ -1222,15 +1287,13 @@ class App:
             rw.pack(fill="x", pady=S(4))
             Switch(rw, v).pack(side="left")
             lbl(rw, lab, bg=CARD).pack(side="left", padx=S(10))
-        self.b1 = Btn(rc, "Upload files only", lambda: self.go_push(False), width=300, height=42, bg=BG)
+        self.b1 = Btn(act, "Upload files only", lambda: self.go_push(False), width=300, height=42, bg=BG)
         self.b1.pack(fill="x")
-        self.b2 = Btn(rc, "Build APK", lambda: self.go_push(True), "primary", 300, 46, bg=BG)
+        self.b2 = Btn(act, "Build APK", lambda: self.go_push(True), "primary", 300, 46, bg=BG)
         self.b2.pack(fill="x", pady=(S(10), 0))
-        bt = tk.Frame(r, bg=BG)
-        bt.pack(fill="x", padx=S(26), pady=S(14))
         self.bar = Bar(bt)
         self.bar.pack(fill="x")
-        self.logbox = tk.Text(bt, height=6, bg=CARD, fg=FG, relief="flat", state="disabled", font=("Consolas", 10), bd=0, padx=S(12), pady=S(8), highlightthickness=1, highlightbackground=LINE)
+        self.logbox = tk.Text(bt, height=5, bg=CARD, fg=FG, relief="flat", state="disabled", font=("Consolas", 10), bd=0, padx=S(12), pady=S(8), highlightthickness=1, highlightbackground=LINE)
         self.logbox.pack(fill="x", pady=(S(10), 0))
         for tg, cl in (("ok", OK), ("err", ERR), ("dim", MUTED)):
             self.logbox.tag_configure(tg, foreground=cl)
@@ -1648,7 +1711,7 @@ class App:
         w = tk.Toplevel(self.root)
         w.title(T("Devices"))
         w.configure(bg=BG)
-        center(w, S(760), S(620), self.root)
+        fit(w, S(760), S(620))
         pad = tk.Frame(w, bg=BG)
         pad.pack(fill="both", expand=True, padx=S(22), pady=S(18))
         lbl(pad, "Devices signed in to the same GitHub account (via private repo c2a-sync)", fg=MUTED, bg=BG).pack(anchor="w", pady=(0, S(8)))
@@ -1722,8 +1785,8 @@ class App:
             bg(job)
         for t, fn, kd, wd in (("Refresh", refresh, "ghost", 110), ("Send file…", send_file, "ghost", 130), ("Send project ZIP", send_proj, "ghost", 170)):
             Btn(bar, t, fn, kd, wd, bg=BG).pack(side="left", padx=(0, S(8)))
-        inb.pack(fill="x")
-        Btn(pad, "Download", recv, "primary", 200, 42, bg=BG).pack(fill="x", pady=S(12))
+        Btn(pad, "Download", recv, "primary", 200, 42, bg=BG).pack(side="bottom", fill="x", pady=(S(12), 0))
+        inb.pack(fill="both", expand=True)
         refresh()
 
     # ── заливка / сборка ──
