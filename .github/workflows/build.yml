@@ -30,8 +30,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install pyinstaller
-      - run: pyinstaller --noconfirm --onefile --windowed --name Code2APK --add-data "shared/builder;builder" desktop/code2apk.py
+      - run: pip install pyinstaller pillow
+      - run: python desktop/make_icon.py
+      # запоминаем репозиторий и номер сборки: по ним приложение само проверяет обновления при каждом запуске
+      - run: python -c "import json;json.dump({'repo':'${{ github.repository }}','build':${{ github.run_number }},'sha':'${{ github.sha }}'},open('desktop/build_info.json','w'))"
+      - run: pyinstaller --noconfirm --onefile --windowed --name Code2APK --icon desktop/icon.ico --add-data "shared/builder;builder" --add-data "desktop/build_info.json;." --add-data "desktop/icon.png;." desktop/code2apk.py
       - uses: actions/upload-artifact@v4
         with:
           name: Code2APK-exe
